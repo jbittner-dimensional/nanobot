@@ -3,6 +3,7 @@ package system
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -52,20 +53,22 @@ func ensureSessionDir(sessionID string) (string, error) {
 }
 
 type Server struct {
-	defaultModel   string
-	configDir      string
-	tools          mcp.ServerTools
-	subscriptions  *fswatch.SubscriptionManager
-	fileWatchers   map[string]*fswatch.Watcher
-	fileWatchersMu sync.Mutex
+	defaultModel      string
+	configDir         string
+	tools             mcp.ServerTools
+	subscriptions     *fswatch.SubscriptionManager
+	fileWatchers      map[string]*fswatch.Watcher
+	fileWatchersMu    sync.Mutex
+	webFetchTransport *http.Transport
 }
 
 func NewServer(defaultModel, configDir string) *Server {
 	s := &Server{
-		defaultModel:  defaultModel,
-		configDir:     configDir,
-		subscriptions: fswatch.NewSubscriptionManager(context.Background()),
-		fileWatchers:  make(map[string]*fswatch.Watcher),
+		defaultModel:      defaultModel,
+		configDir:         configDir,
+		subscriptions:     fswatch.NewSubscriptionManager(context.Background()),
+		fileWatchers:      make(map[string]*fswatch.Watcher),
+		webFetchTransport: newWebFetchTransport(),
 	}
 
 	s.tools = mcp.NewServerTools(
@@ -903,6 +906,36 @@ func (s *Server) grep(ctx context.Context, params GrepParams) (string, error) {
 	return strings.TrimSpace(result.String()), nil
 }
 
+// newWebFetchTransport returns the *http.Transport used by webFetch outbound
+// requests. When OBOT_CLIENT_CERT and OBOT_CLIENT_KEY env vars are both set,
+// the named PEM files are loaded and presented as a TLS client certificate on
+// outbound HTTPS handshakes (mTLS). If the env vars are unset, or the files
+// fail to load, the transport falls back to default behavior so webFetch
+// remains usable for non-mTLS URLs.
+func newWebFetchTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+
+	certPath := os.Getenv("OBOT_CLIENT_CERT")
+	keyPath := os.Getenv("OBOT_CLIENT_KEY")
+	if certPath == "" || keyPath == "" {
+		return transport
+	}
+
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		slog.Warn("webFetch: failed to load client certificate; proceeding without client auth",
+			"cert", certPath, "key", keyPath, "error", err)
+		return transport
+	}
+
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	}
+	transport.TLSClientConfig.Certificates = []tls.Certificate{cert}
+	slog.Info("webFetch: client certificate loaded for outbound mTLS", "cert", certPath)
+	return transport
+}
+
 // WebFetch tool
 type WebFetchParams struct {
 	URL     string `json:"url"`
@@ -926,9 +959,11 @@ func (s *Server) webFetch(ctx context.Context, params WebFetchParams) (string, e
 		timeout = max(time.Duration(*params.Timeout)*time.Second, maxHTTPTimeout)
 	}
 
-	// Create HTTP client with timeout
+	// Create HTTP client with timeout; reuses the Server's shared transport
+	// (which may carry an OBOT_CLIENT_CERT/_KEY client certificate for mTLS).
 	client := &http.Client{
-		Timeout: timeout,
+		Timeout:   timeout,
+		Transport: s.webFetchTransport,
 	}
 
 	// Create request
